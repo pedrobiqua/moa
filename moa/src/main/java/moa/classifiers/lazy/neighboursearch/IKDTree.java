@@ -8,6 +8,8 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.util.Arrays;
 
+// TODO: Ainda está com alguns Bugs! Preciso ver com calma de como arrumar!.
+
 public class IKDTree extends NearestNeighbourSearch {
 
     public class HeapElement {
@@ -744,9 +746,5 @@ public class IKDTree extends NearestNeighbourSearch {
                     id, rightId
             ));
         }
-    }
-
-    public void testeHeap(Instance inst) {
-
     }
 }
