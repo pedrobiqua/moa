@@ -4,298 +4,247 @@ import com.yahoo.labs.samoa.instances.Instance;
 import com.yahoo.labs.samoa.instances.Instances;
 import com.yahoo.labs.samoa.instances.InstancesHeader;
 
-import java.io.FileWriter;
-import java.io.IOException;
 import java.util.Arrays;
 
-// TODO: Ainda está com alguns Bugs! Preciso ver com calma de como arrumar!.
-
+/**
+ * Sequential (single-thread) port of the ikd-Tree (Cai, Xu, Zhang, 2021) to MOA.
+ *
+ * Port of hku-mars/ikd-Tree with the parallel re-build, box-wise operations and
+ * down-sampling removed. Operations kept:
+ *   - insert (Add_by_point)      -> {@link #insert(Instance)} / {@link #update(Instance)}
+ *   - lazy delete (Delete_by_point) -> {@link #lazyDelete(Instance)}
+ *   - kNN with bounding-box pruning (Search) -> {@link #kNearestNeighbours(Instance, int)}
+ *   - balanced build (BuildTree)  -> {@link #build(Instances)}
+ *
+ * Like the original, the kNN prune uses the per-node bounding box ("range") and
+ * assumes a squared-Euclidean style distance: the box distance is the sum of
+ * m_DistanceFunction.sqDifference() over the attributes. Not thread-safe.
+ */
 public class IKDTree extends NearestNeighbourSearch {
 
-    public class HeapElement {
-        public Instance inst;
-        public double distance;
-        HeapElement(Instance inst, double dist) {
-            this.inst = inst;
-            this.distance = dist;
-        }
-    }
+    /** Subtrees with this many nodes or fewer are never re-built (Minimal_Unbalanced_Tree_Size). */
+    private static final int MINIMAL_UNBALANCED_TREE_SIZE = 10;
 
-    /**
-     * This heap is based on MOA MyHeap.
-     */
-    public class Heap {
-        private HeapElement[] heap = null;
-        private int position = -1;
+    // ------------------------------------------------------------------ Node
 
-        public Heap(int maxSize) {
-            heap = new HeapElement[maxSize];
-        }
-
-        public int size() {
-            return position + 1;
-        }
-
-        public HeapElement peek() {
-            return heap[0];
-        }
-
-        public HeapElement get() throws Exception {
-            if (position == - 1)
-                throw new Exception("No elements present in the heap");
-
-            HeapElement result = heap[0];
-            heap[0] = heap[position--];
-            heap[position + 1] = null;
-            downheap();
-            return result;
-        }
-
-        public void put(Instance inst, double d) throws Exception {
-            if (position == heap.length -1)
-                throw new Exception("the number of elements cannot exceed the " +
-                        "initially set maximum limit");
-            position++;
-            heap[position] = new HeapElement(inst, d);
-            upheap();
-        }
-
-        public void putBySubstitute(Instance inst, double d) throws Exception {
-            HeapElement head = get();
-            put(inst, d);
-            if (head.distance == heap[0].distance) {
-                putKthNearest(head.inst, head.distance);
-            } else if (head.distance > heap[0].distance) {
-                kthNearest = null;
-                kthNearestSize = 0;
-                initSize = 10;
-            } else if (head.distance < heap[0].distance) {
-                throw new Exception("The substituted element is smaller than the " +
-                        "head element. put() should have been called " +
-                        "in place of putBySubstitute()");
-            }
-
-        }
-
-        /** The kth nearest ones. */
-        HeapElement[] kthNearest = null;
-
-        /** The number of kth nearest elements. */
-        int kthNearestSize = 0;
-
-        /** The initial size of the heap. */
-        int initSize = 10;
-
-        /**
-         * returns the number of k nearest.
-         *
-         * @return the number of k nearest
-         * @see #kthNearestSize
-         */
-        public int noOfKthNearest() {
-            return kthNearestSize;
-        }
-
-        /**
-         * returns the kth nearest element or null if none there.
-         *
-         * @return the kth nearest element
-         */
-        public HeapElement getKthNearest() {
-            if (kthNearestSize == 0)
-                return null;
-            kthNearestSize--;
-            return kthNearest[kthNearestSize];
-        }
-
-        /**
-         * Stores kth nearest elements (if there are
-         * more than one).
-         *
-         * @param inst the Instance
-         * @param d the distance
-         */
-        public void putKthNearest(Instance inst, double d) {
-            if (kthNearest == null) {
-                kthNearest = new HeapElement[initSize];
-            }
-            if (kthNearestSize >= kthNearest.length) {
-                initSize += initSize;
-                HeapElement[] temp = new HeapElement[initSize];
-                System.arraycopy(kthNearest, 0, temp, 0, kthNearest.length);
-                kthNearest = temp;
-            }
-            kthNearest[kthNearestSize++] = new HeapElement(inst, d);
-        }
-
-        private void upheap() {
-            int index = position;
-            int parentIndex = (index - 1) / 2;
-            while (parentIndex >= 0 && heap[index].distance > heap[parentIndex].distance) {
-                swap(index, parentIndex);
-                index = parentIndex;
-                parentIndex = (index - 1) / 2;
-            }
-
-        }
-
-        private void downheap() {
-            int endIndex = position;
-            if (endIndex == -1) return;
-            int index = 0;
-            while (index <= endIndex) {
-                int leftIndex = 2 * index + 1;
-                int rightIndex = 2 * index + 2;
-                if (leftIndex > endIndex) break;
-                int childToSwap = rightIndex > endIndex
-                        ? leftIndex
-                        : heap[leftIndex].distance > heap[rightIndex].distance
-                            ? leftIndex
-                            : rightIndex;
-
-                if (heap[index].distance > heap[childToSwap].distance) break;
-                swap(index, childToSwap);
-                index = childToSwap;
-            }
-
-        }
-
-        private void swap(int firstIndex, int secondIndex) {
-            HeapElement temp = heap[firstIndex];
-            heap[firstIndex] = heap[secondIndex];
-            heap[secondIndex] = temp;
-        }
-    }
-
-    public class Node {
-        // Params default kdtree
-        Instance point;
+    private static final class Node {
+        final Instance point;
         Node left, right;
-        int axis;
+        final int axis;                 // index into attIdx (0..numDim-1)
 
-        // Params ikdtree
-        int treeSize, invalidnum;
-        Boolean deleted, treeDeleted, pushdown;
-        double[][] range;
+        int treeSize, invalidNum;
+        boolean deleted, treeDeleted;
 
-        Node(int d, Instance inst, int axis) {
-            this.point = inst;
+        // Bounding box of the *valid* (non-deleted) points of the subtree.
+        final double[] min, max;
+
+        Node(Instance point, int axis, int numDim) {
+            this.point = point;
             this.axis = axis;
-
-            range = new double[d][2];
-            for (double[] doubles : range) {
-                Arrays.fill(doubles, 0.0);
-            }
-            left = null;
-            right = null;
-
-            treeSize = 0;
-            invalidnum = 0;
-
-            treeDeleted = false;
-            deleted = false;
+            this.min = new double[numDim];
+            this.max = new double[numDim];
         }
-
-        double getValue() {
-            return point.value(axis);
-        }
-
     }
 
-    InstancesHeader header;
+    // ------------------------------------------------------------ kNN max-heap
 
+    /** Fixed-capacity binary max-heap keyed on distance (MANUAL_HEAP in the C++). */
+    private static final class KnnHeap {
+        final Instance[] inst;
+        final double[] dist;
+        int size = 0;
+
+        KnnHeap(int capacity) {
+            inst = new Instance[capacity];
+            dist = new double[capacity];
+        }
+
+        double top() {
+            return dist[0];
+        }
+
+        void push(Instance i, double d) {
+            int c = size++;
+            while (c > 0) {
+                int p = (c - 1) >>> 1;
+                if (dist[p] >= d) break;
+                dist[c] = dist[p];
+                inst[c] = inst[p];
+                c = p;
+            }
+            dist[c] = d;
+            inst[c] = i;
+        }
+
+        /** Places (i, d) at the root and restores the heap property (size unchanged). */
+        void siftDown(Instance i, double d) {
+            int p = 0;
+            while (true) {
+                int c = 2 * p + 1;
+                if (c >= size) break;
+                if (c + 1 < size && dist[c + 1] > dist[c]) c++;
+                if (dist[c] <= d) break;
+                dist[p] = dist[c];
+                inst[p] = inst[c];
+                p = c;
+            }
+            dist[p] = d;
+            inst[p] = i;
+        }
+
+        void pop() {
+            int last = --size;
+            Instance li = inst[last];
+            double ld = dist[last];
+            inst[last] = null;
+            if (last > 0) siftDown(li, ld);
+        }
+    }
+
+    // ---------------------------------------------------------------- fields
+
+    private final double alphaDel;   // delete_criterion_param (paper: alpha_del)
+    private final double alphaBal;   // balance_criterion_param (paper: alpha_bal)
+
+    private InstancesHeader header;
     private Node root;
     private int numDim;
-    private final double alpha_bal = 0.6;
-    private final double alpha_del = 0.5;
-    private final int minTreeSize = 10;
+    private int[] attIdx;            // dimension d -> attribute index (class excluded)
 
     private double[] m_DistanceList;
 
+    // scratch / per-operation state
+    private boolean found;
+    private int flattenPos;
+    private double[] scratchMin, scratchMax;
+
+    // per-query state
+    private Instance qInst;
+    private double[] qVals;
+    private int qK;
+    private KnnHeap qHeap;
+
+    // statistics (useful to compare against the C++ version)
+    private long rebuildCount = 0;
+    private long rebuiltNodes = 0;
+
+    public IKDTree() {
+        this(0.5, 0.6);
+    }
+
+    public IKDTree(double alphaDel, double alphaBal) {
+        this.alphaDel = alphaDel;
+        this.alphaBal = alphaBal;
+    }
+
+    // ------------------------------------------------------------ public API
+
+    /** Bulk build (Build() in the C++). Discards the current tree. */
+    public void build(Instances insts) throws Exception {
+        root = null;
+        int n = insts.size();
+        if (n == 0) return;
+        Instance[] storage = new Instance[n];
+        for (int i = 0; i < n; i++) {
+            Instance ins = insts.instance(i);
+            checkMissing(ins);
+            storage[i] = ins;
+        }
+        init(storage[0]);
+        root = buildTree(storage, 0, n - 1);
+    }
+
+    /** Inserts one instance (Add_by_point). */
+    public void insert(Instance ins) throws Exception {
+        checkMissing(ins);
+        init(ins);
+        // If the distance function keeps min/max ranges for normalisation and you want
+        // them to follow the stream, call m_DistanceFunction.update(ins) here.
+        root = add(root, ins, -1);
+    }
+
+    @Override
+    public void update(Instance ins) throws Exception {
+        insert(ins);
+    }
+
+    /**
+     * Lazy delete (Delete_by_point): marks the node as deleted, the point is physically
+     * removed only when a re-build covers it.
+     *
+     * @return true if a matching, not yet deleted instance was found
+     */
+    public boolean lazyDelete(Instance ins) {
+        if (root == null) return false;
+        found = false;
+        root = delete(root, ins);
+        return found;
+    }
+
+    /** Number of nodes physically in the tree (including lazily deleted ones). */
+    public int size() {
+        return root == null ? 0 : root.treeSize;
+    }
+
+    /** Number of valid (non-deleted) instances. */
+    public int validSize() {
+        return root == null ? 0 : root.treeSize - root.invalidNum;
+    }
+
+    public int height() {
+        return height(root);
+    }
+
+    public long getRebuildCount() {
+        return rebuildCount;
+    }
+
+    public long getRebuiltNodes() {
+        return rebuiltNodes;
+    }
+
     @Override
     public Instance nearestNeighbour(Instance target) throws Exception {
-        return (kNearestNeighbours(target, 1)).instance(0);
+        return kNearestNeighbours(target, 1).instance(0);
     }
 
+    /**
+     * Returns the k nearest valid instances, nearest first. The i-th distance of
+     * {@link #getDistances()} corresponds to the i-th returned instance.
+     */
     @Override
     public Instances kNearestNeighbours(Instance target, int k) throws Exception {
-        Heap heap = new Heap(k);
-        findNearestNeighbours(target, root, k, heap);
+        if (header == null)
+            throw new Exception("The tree is empty: insert/build before calling kNearestNeighbours().");
 
-        // Pega as distancias encontradas e os pontos
-        Instances neighbours = new Instances(m_Instances, (heap.size() + heap
-                .noOfKthNearest()));
-        m_DistanceList = new double[heap.size() + heap.noOfKthNearest()];
-        int[] indices = new int[heap.size() + heap.noOfKthNearest()];
-        int i = indices.length - 1;
-        HeapElement h;
-        while (heap.noOfKthNearest() > 0) {
-            h = heap.getKthNearest();
-            neighbours.add(h.inst);
-            m_DistanceList[i] = h.distance;
-            i--;
+        if (root == null || k <= 0 || root.treeSize == root.invalidNum) {
+            m_DistanceList = new double[0];
+            return new Instances(header, 0);
         }
-        while (heap.size() > 0) {
-            h = heap.get();
-            neighbours.add(h.inst);
-            m_DistanceList[i] = h.distance;
-            i--;
+
+        qInst = target;
+        qK = k;
+        qHeap = new KnnHeap(Math.min(k, root.treeSize));
+        if (qVals == null) qVals = new double[numDim];
+        for (int d = 0; d < numDim; d++) qVals[d] = target.value(attIdx[d]);
+
+        search(root);
+
+        int n = qHeap.size;
+        Instance[] out = new Instance[n];
+        m_DistanceList = new double[n];
+        for (int i = n - 1; i >= 0; i--) {          // max-heap: pops farthest first
+            out[i] = qHeap.inst[0];
+            m_DistanceList[i] = qHeap.dist[0];
+            qHeap.pop();
         }
+        qInst = null;
+        qHeap = null;
+
         m_DistanceFunction.postProcessDistances(m_DistanceList);
+        Instances neighbours = new Instances(header, n);
+        for (Instance ins : out) neighbours.add(ins);
         return neighbours;
-    }
-
-    private void findNearestNeighbours(Instance target, Node node, int k,
-                                       Heap heap) throws Exception {
-
-        if (node == null) {
-            return;
-        }
-
-        Node best, other;
-        if (target.value(node.axis) <= node.getValue()) {
-            best = node.left;
-            other = node.right;
-        } else {
-            best = node.right;
-            other = node.left;
-        }
-
-        findNearestNeighbours(target, best, k, heap);
-
-        // Computes the distance and adds the node to the heap if it is closer than the current neighbors.
-        if (!node.deleted) {
-            double distNode;
-            if (heap.size() < k) {
-                distNode = m_DistanceFunction.distance(
-                        node.point,
-                        target,
-                        Double.POSITIVE_INFINITY);
-                heap.put(node.point, distNode);
-            } else {
-                HeapElement worst = heap.peek();
-                distNode = m_DistanceFunction.distance(
-                        node.point,
-                        target,
-                        worst.distance);
-                if (distNode < worst.distance) {
-                    heap.putBySubstitute(node.point, distNode);
-                } else if (distNode == worst.distance) {
-                    heap.putKthNearest(node.point, distNode);
-                }
-            }
-        }
-
-        // Computes the squared distance to the splitting hyperplane.
-        double planeDist = m_DistanceFunction.sqDifference(
-                node.axis,
-                target.value(node.axis),
-                node.getValue());
-
-        // If the distance is within the search radius, checks the other subtree.
-        if (heap.size() < k || planeDist <= heap.peek().distance) {
-            findNearestNeighbours(target, other, k, heap);
-        }
     }
 
     @Override
@@ -307,235 +256,287 @@ public class IKDTree extends NearestNeighbourSearch {
         return m_DistanceList;
     }
 
-    @Override
-    public void update(Instance ins) throws Exception {
-        checkMissing(ins);
-        // Init header and number of dimensions
-        if (header == null) header = new InstancesHeader(ins.dataset());
-        if (numDim == 0) numDim = ins.numAttributes() - 1;
-        root = insert(root, ins, -1);
+    // ------------------------------------------------------------ kNN search
+
+    /** Port of KD_TREE::Search (without max_dist and without multi-thread locking). */
+    private void search(Node node) {
+        if (node == null || node.treeDeleted) return;
+
+        KnnHeap q = qHeap;
+        if (!node.deleted) {
+            double cutoff = q.size < qK ? Double.POSITIVE_INFINITY : q.top();
+            double dist = m_DistanceFunction.distance(node.point, qInst, cutoff);
+            if (q.size < qK) q.push(node.point, dist);
+            else if (dist < q.top()) q.siftDown(node.point, dist);
+        }
+
+        double dl = boxDist(node.left);
+        double dr = boxDist(node.right);
+
+        if (q.size < qK || (dl < q.top() && dr < q.top())) {
+            if (dl <= dr) {
+                search(node.left);
+                if (q.size < qK || dr < q.top()) search(node.right);
+            } else {
+                search(node.right);
+                if (q.size < qK || dl < q.top()) search(node.left);
+            }
+        } else {
+            if (dl < q.top()) search(node.left);
+            if (dr < q.top()) search(node.right);
+        }
     }
 
-    /**
-     * Inserts an instance recursively into the KD-tree.
-     *
-     * @param node       current node
-     * @param inst       instance to insert
-     * @param fatherAxis axis used by the parent node
-     * @return the updated node
-     */
-    private Node insert(Node node, Instance inst, int fatherAxis) {
-        // Case 0.
+    /** Port of calc_box_dist: squared distance from the query to the node's bounding box. */
+    private double boxDist(Node n) {
+        if (n == null) return Double.POSITIVE_INFINITY;
+        double s = 0.0;
+        for (int d = 0; d < numDim; d++) {
+            double v = qVals[d];
+            if (v < n.min[d]) s += m_DistanceFunction.sqDifference(attIdx[d], v, n.min[d]);
+            else if (v > n.max[d]) s += m_DistanceFunction.sqDifference(attIdx[d], v, n.max[d]);
+        }
+        return s;
+    }
+
+    // ---------------------------------------------------------------- insert
+
+    /** Port of Add_by_point (allow_rebuild = true). Strictly smaller goes left, otherwise right. */
+    private Node add(Node node, Instance p, int fatherAxis) {
         if (node == null) {
-            int axis = (fatherAxis + 1) % numDim;
-            node = new Node(numDim, inst, axis);
-            updateTree(node);
+            Node n = new Node(p, (fatherAxis + 1) % numDim, numDim);
+            pullUp(n);
+            return n;
+        }
+        if (p.value(attIdx[node.axis]) < node.point.value(attIdx[node.axis]))
+            node.left = add(node.left, p, node.axis);
+        else
+            node.right = add(node.right, p, node.axis);
+
+        pullUp(node);
+        if (criterionCheck(node)) node = rebuild(node);
+        return node;
+    }
+
+    // ----------------------------------------------------------- lazy delete
+
+    /**
+     * Port of Delete_by_point. Differences from the C++:
+     *  - when the coordinate on the split axis is equal, both children are searched,
+     *    because a bulk build (nth_element) may leave equal values on either side;
+     *  - the matching node recomputes its own attributes (pullUp) before returning.
+     * As in the C++, the node that was found is not itself checked for re-build;
+     * its ancestors are.
+     */
+    private Node delete(Node node, Instance target) {
+        if (node == null || node.treeDeleted) return node;
+
+        if (!node.deleted && sameInstance(node.point, target)) {
+            node.deleted = true;
+            found = true;
+            pullUp(node);
             return node;
         }
-        // Decide which subtree to follow
-        if (inst.value(node.axis) <= node.point.value(node.axis))
-            node.left = insert(node.left, inst, node.axis);
-        else
-            node.right = insert(node.right, inst, node.axis);
 
-        // Update new node
-        updateTree(node);
-        if (criterionCheck(node)) {
-            node = rebuildTree(node);
+        double tv = target.value(attIdx[node.axis]);
+        double nv = node.point.value(attIdx[node.axis]);
+        if (tv < nv) {
+            node.left = delete(node.left, target);
+        } else if (tv > nv) {
+            node.right = delete(node.right, target);
+        } else {
+            node.left = delete(node.left, target);
+            if (!found) node.right = delete(node.right, target);
+        }
+
+        if (found) {
+            pullUp(node);
+            if (criterionCheck(node)) node = rebuild(node);
         }
         return node;
     }
 
-    /**
-     * Updates the size and number of inactive nodes in the subtree.
-     *
-     * @param node root node of the subtree
-     */
-    private void updateTree(Node node) {
-        if (node == null)
-            return;
-
-        int leftSize = 0;
-        int rightSize = 0;
-
-        int leftInvalid = 0;
-        int rightInvalid = 0;
-
-        if (node.left != null) {
-            leftSize = node.left.treeSize;
-            leftInvalid = node.left.invalidnum;
-        }
-
-        if (node.right != null) {
-            rightSize = node.right.treeSize;
-            rightInvalid = node.right.invalidnum;
-        }
-
-        // Total number of nodes in the subtree.
-        node.treeSize = leftSize + rightSize + 1;
-
-        // Total number of inactive nodes in the subtree,
-        // including the current node if it is inactive.
-        node.invalidnum = leftInvalid + rightInvalid;
-
-        if (node.deleted)
-            node.invalidnum++;
-
-        boolean leftDeleted =
-                node.left == null || node.left.treeDeleted;
-
-        boolean rightDeleted =
-                node.right == null || node.right.treeDeleted;
-
-        node.treeDeleted =
-                node.deleted && leftDeleted && rightDeleted;
+    /** Same object, or same features and same class value. */
+    private boolean sameInstance(Instance a, Instance b) {
+        if (a == b) return true;
+        for (int d = 0; d < numDim; d++)
+            if (a.value(attIdx[d]) != b.value(attIdx[d])) return false;
+        return a.classIndex() < 0 || a.classValue() == b.classValue();
     }
 
-    /**
-     * Checks whether the subtree rooted at the given node
-     * satisfies the rebuild criteria.
-     *
-     * @param t root node of the subtree
-     * @return true if the subtree should be rebuilt
-     */
+    // -------------------------------------------------- balance / re-building
+
+    /** Port of Criterion_Check: alpha_del and alpha_bal criteria. */
     private boolean criterionCheck(Node t) {
-        if (root.treeSize <= minTreeSize)
-            return false;
-
-        // Alpha del
-        double deleteEvaluation = (double) t.invalidnum / t.treeSize;
-        if (deleteEvaluation > alpha_del) return true;
-
-        // Alpha bal
-        Node son = t.left;
-        if (son == null) son = t.right;
+        if (t.treeSize <= MINIMAL_UNBALANCED_TREE_SIZE) return false;
+        Node son = (t.left != null) ? t.left : t.right;
+        double deleteEvaluation = (double) t.invalidNum / t.treeSize;
         double balanceEvaluation = (double) son.treeSize / (t.treeSize - 1);
-        return balanceEvaluation > alpha_bal || balanceEvaluation < 1.0 - alpha_bal;
+        if (deleteEvaluation > alphaDel) return true;
+        return balanceEvaluation > alphaBal || balanceEvaluation < 1.0 - alphaBal;
     }
 
-    /**
-     *
-     *
-     * @param node
-     */
-    private Node rebuildTree(Node node) {
-        // Flatten para instances, cria Instances do tamanho que vai ser preciso, depois no build faz o processo de split e afins
-        Instances insts = new Instances(header, (node.treeSize - node.invalidnum));
-        flatten(node, insts);
-        return buildTree(insts);
+    /** Single-thread Rebuild: flatten valid points, build a perfectly balanced subtree. */
+    private Node rebuild(Node node) {
+        int n = node.treeSize - node.invalidNum;
+        Instance[] storage = new Instance[n];
+        flattenPos = 0;
+        flatten(node, storage);
+        rebuildCount++;
+        rebuiltNodes += n;
+        return buildTree(storage, 0, n - 1);
     }
 
-    private void flatten(Node node, Instances insts) {
-        if (node == null)
-            return;
-        if (!node.deleted)
-            insts.add(node.point);
-        flatten(node.left, insts);
-        flatten(node.right, insts);
+    private void flatten(Node node, Instance[] storage) {
+        if (node == null || node.treeDeleted) return;
+        if (!node.deleted) storage[flattenPos++] = node.point;
+        flatten(node.left, storage);
+        flatten(node.right, storage);
     }
 
-    /**
-     *
-     * @param insts
-     */
-    private Node buildTree(Instances insts) {
-        return splitTree(insts);
-    }
+    /** Port of BuildTree: split on the axis of maximal range at the median position. */
+    private Node buildTree(Instance[] s, int l, int r) {
+        if (l > r) return null;
+        int mid = (l + r) >>> 1;
 
-    /**
-     *
-     *
-     * @param instances
-     * @return
-     */
-    private Node splitTree(Instances instances) {
-        if (instances.size() == 0 ) return null;
-
-        // Lista de indices
-        int[] insts = new int[instances.size()];
-        for (int i = 0; i < insts.length; i++) insts[i] = i;
-        int left = 0;
-        int right = insts.length - 1;
-        int mid = (left + right) / 2;
-
-        int axis = maxRangeAxis(instances, insts);
-        int midIdx = select(instances, axis, insts, left, right, mid);
-
-        Instance instanceMid = instances.instance(midIdx);
-        Instances leftInsts = new Instances(header);
-        Instances rightInsts = new Instances(header);
-
-        for (int i = left; i <= right; i++) {
-            int idx = insts[i];
-            if (idx == midIdx)
-                continue;
-            Instance instance = instances.instance(idx);
-            if (instance.value(axis) <= instanceMid.value(axis)) {
-                leftInsts.add(instance);
-            } else {
-                rightInsts.add(instance);
+        Arrays.fill(scratchMin, Double.POSITIVE_INFINITY);
+        Arrays.fill(scratchMax, Double.NEGATIVE_INFINITY);
+        for (int i = l; i <= r; i++) {
+            Instance ins = s[i];
+            for (int d = 0; d < numDim; d++) {
+                double v = ins.value(attIdx[d]);
+                if (v < scratchMin[d]) scratchMin[d] = v;
+                if (v > scratchMax[d]) scratchMax[d] = v;
+            }
+        }
+        int axis = 0;
+        double best = scratchMax[0] - scratchMin[0];
+        for (int d = 1; d < numDim; d++) {
+            double range = scratchMax[d] - scratchMin[d];
+            if (range > best) {
+                best = range;
+                axis = d;
             }
         }
 
-        Node t = new Node(numDim, instanceMid, axis);
+        nthElement(s, l, r, mid, attIdx[axis]);
 
-        t.left = splitTree(leftInsts);
-        t.right = splitTree(rightInsts);
-
-        updateTree(t);
-
+        Node t = new Node(s[mid], axis, numDim);
+        t.left = buildTree(s, l, mid - 1);
+        t.right = buildTree(s, mid + 1, r);
+        pullUp(t);
         return t;
     }
 
     /**
-     *
-     *
-     * @return
+     * std::nth_element equivalent: afterwards s[nth] is the element that would be there
+     * if [lo, hi] were sorted by attribute attr; smaller-or-equal values are on its left,
+     * greater-or-equal on its right. Iterative 3-way quickselect (safe with duplicates).
      */
-    private int maxRangeAxis(Instances instances, int[] insts) {
+    private static void nthElement(Instance[] s, int lo, int hi, int nth, int attr) {
+        while (lo < hi) {
+            double a = s[lo].value(attr);
+            double b = s[(lo + hi) >>> 1].value(attr);
+            double c = s[hi].value(attr);
+            double pivot = Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
 
-        double[] min = new double[numDim];
-        double[] max = new double[numDim];
-
-        Arrays.fill(min, Double.POSITIVE_INFINITY);
-        Arrays.fill(max, Double.NEGATIVE_INFINITY);
-
-        for (int i : insts) {
-            Instance instance = instances.instance(i);
-            for (int j = 0; j < numDim; j++) {
-                double value = instance.value(j);
-
-                if (value < min[j])
-                    min[j] = value;
-
-                if (value > max[j])
-                    max[j] = value;
+            int lt = lo, gt = hi, i = lo;
+            while (i <= gt) {
+                double v = s[i].value(attr);
+                if (v < pivot) {
+                    swap(s, lt++, i++);
+                } else if (v > pivot) {
+                    swap(s, i, gt--);
+                } else {
+                    i++;
+                }
             }
+            if (nth < lt) hi = lt - 1;
+            else if (nth > gt) lo = gt + 1;
+            else return;
         }
+    }
 
-        int axis = 0;
-        double maxRange = max[0] - min[0];
-
-        for (int j = 1; j < numDim; j++) {
-            double range = max[j] - min[j];
-
-            if (range > maxRange) {
-                maxRange = range;
-                axis = j;
-            }
-        }
-
-        return axis;
+    private static void swap(Instance[] s, int i, int j) {
+        Instance t = s[i];
+        s[i] = s[j];
+        s[j] = t;
     }
 
     /**
-     * Checks if there is any missing value in the given
-     * instance.
-     *
-     * @param ins The instance to check missing values in.
-     * @throws Exception If there is a missing value in the
-     *                   instance.
+     * Port of Update (Pullup): treeSize, invalidNum, treeDeleted and the bounding box
+     * of the valid points of the subtree.
      */
+    private void pullUp(Node n) {
+        Node l = n.left, r = n.right;
+
+        int size = 1;
+        int invalid = n.deleted ? 1 : 0;
+        boolean allDeleted = n.deleted;
+        if (l != null) {
+            size += l.treeSize;
+            invalid += l.invalidNum;
+            allDeleted &= l.treeDeleted;
+        }
+        if (r != null) {
+            size += r.treeSize;
+            invalid += r.invalidNum;
+            allDeleted &= r.treeDeleted;
+        }
+        n.treeSize = size;
+        n.invalidNum = invalid;
+        n.treeDeleted = allDeleted;
+
+        double[] mn = n.min, mx = n.max;
+        if (allDeleted) {                    // never used by the search; keep it finite
+            for (int d = 0; d < numDim; d++) {
+                double v = n.point.value(attIdx[d]);
+                mn[d] = v;
+                mx[d] = v;
+            }
+            return;
+        }
+        Arrays.fill(mn, Double.POSITIVE_INFINITY);
+        Arrays.fill(mx, Double.NEGATIVE_INFINITY);
+        if (!n.deleted) {
+            for (int d = 0; d < numDim; d++) {
+                double v = n.point.value(attIdx[d]);
+                mn[d] = v;
+                mx[d] = v;
+            }
+        }
+        if (l != null && !l.treeDeleted) merge(mn, mx, l);
+        if (r != null && !r.treeDeleted) merge(mn, mx, r);
+    }
+
+    private void merge(double[] mn, double[] mx, Node child) {
+        for (int d = 0; d < numDim; d++) {
+            if (child.min[d] < mn[d]) mn[d] = child.min[d];
+            if (child.max[d] > mx[d]) mx[d] = child.max[d];
+        }
+    }
+
+    private int height(Node n) {
+        return n == null ? 0 : 1 + Math.max(height(n.left), height(n.right));
+    }
+
+    // ------------------------------------------------------------- utilities
+
+    /** Lazily initialises the header and the attribute mapping (class attribute excluded). */
+    private void init(Instance ins) {
+        if (header != null) return;
+        header = new InstancesHeader(ins.dataset());
+        int classIdx = ins.classIndex();
+        int n = ins.numAttributes();
+        int[] tmp = new int[n];
+        int c = 0;
+        for (int j = 0; j < n; j++) if (j != classIdx) tmp[c++] = j;
+        attIdx = Arrays.copyOf(tmp, c);
+        numDim = c;
+        scratchMin = new double[numDim];
+        scratchMax = new double[numDim];
+    }
+
     private void checkMissing(Instance ins) throws Exception {
         for (int j = 0; j < ins.numValues(); j++) {
             if (ins.index(j) != ins.classIndex())
@@ -545,206 +546,6 @@ public class IKDTree extends NearestNeighbourSearch {
                             + "values. Please run ReplaceMissingValues filter "
                             + "on the dataset before passing it on to the KDTree.");
                 }
-        }
-    }
-
-    /**
-     *
-     *
-     * @param inst
-     * @return
-     */
-    public void delete(Instance inst) throws Exception {
-        boolean deleted = delete(root, inst);
-        if (!deleted)
-            throw new Exception("ERROR: can not delete instance");
-    }
-
-    /**
-     *
-     *
-     * @param node
-     * @param inst
-     * @return
-     */
-    private boolean delete(Node node, Instance inst) {
-        if (node == null)
-            return false;
-
-        // Found the node
-        if (checkEqualInstance(node.point, inst)) {
-            node.deleted = true;
-            updateTree(node);
-            return true;
-        }
-
-        boolean deleted;
-        if (inst.value(node.axis) <= node.point.value(node.axis)) {
-            deleted = delete(node.left, inst);
-        } else {
-            deleted = delete(node.right, inst);
-        }
-
-        if (deleted)
-            updateTree(node);
-
-        return deleted;
-    }
-
-
-    /**
-     * Checks if instance A is equal B instance.
-     *
-     * @param a The instance A.
-     * @param b The instance B.
-     */
-    private boolean checkEqualInstance(Instance a, Instance b){
-        if (a.numAttributes() != b.numAttributes()) return false;
-        for (int i = 0; i < numDim; i++) {
-            if (a.value(i) != b.value(i)) return false;
-        }
-        return true;
-    }
-
-    /**
-     * Partitions the instances around a pivot. Used by quicksort and
-     * kthSmallestValue.
-     *
-     * @param attIdx The attribution/dimension based on which the
-     * instances should be partitioned.
-     * @param index The master index array containing indices of the
-     * instances.
-     * @param l The begining index of the portion of master index
-     * array that should be partitioned.
-     * @param r The end index of the portion of master index array
-     * that should be partitioned.
-     * @return the index of the middle element
-     */
-    private int partition(Instances insts, int attIdx, int[] index, int l, int r) {
-
-        double pivot = insts.instance(index[(l + r) / 2]).value(attIdx);
-        int help;
-
-        while (l < r) {
-            while ((insts.instance(index[l]).value(attIdx) < pivot) && (l < r)) {
-                l++;
-            }
-            while ((insts.instance(index[r]).value(attIdx) > pivot) && (l < r)) {
-                r--;
-            }
-            if (l < r) {
-                help = index[l];
-                index[l] = index[r];
-                index[r] = help;
-                l++;
-                r--;
-            }
-        }
-        if ((l == r) && (insts.instance(index[r]).value(attIdx) > pivot)) {
-            r--;
-        }
-
-        return r;
-    }
-
-    /**
-     * Implements computation of the kth-smallest element according
-     * to Manber's "Introduction to Algorithms".
-     *
-     * @param insts Instances
-     * @param attIdx The dimension/attribute of the instances in
-     * which to find the kth-smallest element.
-     * @param indices The master index array containing indices of
-     * the instances.
-     * @param left The begining index of the portion of the master
-     * index array in which to find the kth-smallest element.
-     * @param right The end index of the portion of the master index
-     * array in which to find the kth-smallest element.
-     * @param k The value of k
-     * @return The index of the kth-smallest element
-     */
-    private int select(Instances insts, int attIdx, int[] indices, int left, int right, int k) {
-        if (left <= right) {
-            int pivotindex = partition(insts, attIdx, indices, left, right);
-            if (pivotindex == k) return indices[pivotindex];
-            else if (pivotindex > k) return select(insts, attIdx, indices, left, pivotindex - 1, k);
-            else return select(insts, attIdx, indices, pivotindex + 1, right, k);
-        }
-        return -1;
-    }
-
-    /**
-     *
-     *
-     * @param fileName
-     * @throws IOException
-     */
-    public void printTree(String fileName) throws IOException {
-        if (root == null) {
-            System.out.println("Árvore vazia.");
-            return;
-        }
-
-        StringBuilder dot = new StringBuilder();
-
-        dot.append("digraph KDTree {\n");
-        dot.append("    node [shape=box, fontname=\"Arial\"];\n");
-
-        int[] counter = {0};
-        generateDot(root, dot, counter);
-
-        dot.append("}\n");
-
-        try (FileWriter writer = new FileWriter(fileName)) {
-            writer.write(dot.toString());
-        }
-    }
-
-    private void generateDot(Node node, StringBuilder dot, int[] counter) {
-        if (node == null)
-            return;
-
-        int id = counter[0]++;
-
-        String label = String.format(
-                "axis=%d\\ntreeSize=%d\\ninvalid=%d\\ndeleted=%s\\ndeletedTree=%s",
-                node.axis,
-                node.treeSize,
-                node.invalidnum,
-                node.deleted,
-                node.treeDeleted
-        );
-
-        String color = node.deleted ? "red" : "black";
-
-        dot.append(String.format(
-                "    n%d [label=\"%s\", color=\"%s\", fontcolor=\"%s\"];\n",
-                id,
-                label.replace("\"", "\\\""),
-                color,
-                color
-        ));
-
-        if (node.left != null) {
-            int leftId = counter[0];
-
-            generateDot(node.left, dot, counter);
-
-            dot.append(String.format(
-                    "    n%d -> n%d [label=\"L\"];\n",
-                    id, leftId
-            ));
-        }
-
-        if (node.right != null) {
-            int rightId = counter[0];
-
-            generateDot(node.right, dot, counter);
-
-            dot.append(String.format(
-                    "    n%d -> n%d [label=\"R\"];\n",
-                    id, rightId
-            ));
         }
     }
 }

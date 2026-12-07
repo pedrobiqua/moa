@@ -20,7 +20,7 @@ public class EvaluateIKDTree extends MainTask {
             ExampleStream.class,
             "generators.RandomTreeGenerator");
 
-    public class Window {
+    public static class Window {
 
         private final int capacity;
         private final Deque<Instance> instances;
@@ -89,7 +89,7 @@ public class EvaluateIKDTree extends MainTask {
                 // Sliding window
                 Instance removed = window.add(target);
                 if (removed != null) {
-                    ikdtree.delete(removed);
+                    ikdtree.lazyDelete(removed);
                 }
                 ikdtree.update(target);
             } catch (Exception e) {
@@ -101,7 +101,6 @@ public class EvaluateIKDTree extends MainTask {
             if (count % 5 == 0){
                 try {
                     String filename = count + ".dot";
-                    ikdtree.printTree(filename);
                 } catch (Exception e) {
                     e.printStackTrace();
                 }

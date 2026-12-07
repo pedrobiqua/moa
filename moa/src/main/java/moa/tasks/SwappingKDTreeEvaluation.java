@@ -256,7 +256,7 @@ public class SwappingKDTreeEvaluation extends MainTask {
         public void update(Instance instance) throws Exception {
             if (window.numInstances() >= windowSize) {
                 Instance removed = window.get(0);
-                search.delete(removed);
+                search.lazyDelete(removed);
             }
             window.add(instance);
             search.update(instance);
@@ -314,13 +314,9 @@ public class SwappingKDTreeEvaluation extends MainTask {
                             ALGORITHMS[algo] + " is not implemented yet. "
                                     + "Add it in createStructure().");
                 case ALGO_IKDTREE:
-                    // TODO: O IKDTREE ainda está com bugs
-//                    IKDTree ikdtree = new IKDTree();
-//                    ikdtree.setInstances(header);
-//                    return new IKDTreeAdapter(ikdtree, header, windowSize);
-                    throw new UnsupportedOperationException(
-                            ALGORITHMS[algo] + " is not implemented yet. "
-                                    + "Add it in createStructure().");
+                    IKDTree ikdtree = new IKDTree();
+                    ikdtree.setInstances(header);
+                    return new IKDTreeAdapter(ikdtree, header, windowSize);
 
                 default:
                     throw new IllegalArgumentException("Unknown algorithm index: " + algo);
